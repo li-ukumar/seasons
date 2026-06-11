@@ -6,6 +6,18 @@ import {
 
 const API = ''  // proxied via vite to localhost:5050
 
+async function fetchJson(path, options = {}) {
+  const res = await fetch(`${API}${path}`, {
+    cache: 'no-store',
+    ...options,
+    headers: {
+      ...(options.headers || {}),
+    },
+  })
+  if (!res.ok) throw new Error(`${path} failed: ${res.status}`)
+  return res.json()
+}
+
 // ─── colours ────────────────────────────────────────────────────────────────
 const C = {
   actual:   '#60a5fa',   // blue
@@ -465,54 +477,87 @@ export default function App() {
   const [inferenceView, setInferenceView] = useState(null)
   const [playing,       setPlaying]       = useState(false)
 
-  const playRef   = useRef(false)
-  const cursorRef = useRef(null)
-  const totalRef  = useRef(1000)
+  const playRef        = useRef(false)
+  const cursorRef      = useRef(null)
+  const totalRef       = useRef(1000)
+  const refreshSeqRef  = useRef(0)
+  const advancingRef   = useRef(false)
+  const autoplayRef    = useRef(null)
   useEffect(() => { cursorRef.current  = cursor   }, [cursor])
   useEffect(() => { totalRef.current   = totalDays }, [totalDays])
 
-  const fetchAll = useCallback(async () => {
+  const applyCursor = useCallback((nextCursor) => {
+    if (!nextCursor) return
+    const merged = {
+      ...(cursorRef.current || {}),
+      ...nextCursor,
+      total_days: nextCursor.total_days ?? cursorRef.current?.total_days ?? totalRef.current,
+    }
+    cursorRef.current = merged
+    totalRef.current = merged.total_days || 1000
+    setCursor(merged)
+    setTotalDays(totalRef.current)
+  }, [])
+
+  const fetchDependentState = useCallback(async (seq) => {
+    const [fc, ag, iv] = await Promise.all([
+      fetchJson('/api/forecast'),
+      fetchJson('/api/agent/log'),
+      fetchJson('/api/inference-view'),
+    ])
+
+    if (seq !== refreshSeqRef.current) return null
+
+    const rows = (fc.dates || []).map((d, i) => ({
+      date: d,
+      actuals: fc.actuals[i],
+      predicted_active: fc.predicted_active[i],
+    }))
+    setChartData(rows)
+    setActivePack(fc.active_pack || 'pack_default')
+    setAgentLog(ag.entries || [])
+    setInferenceView(iv)
+    return fc
+  }, [])
+
+  const fetchAll = useCallback(async (knownCursor = null) => {
+    const seq = ++refreshSeqRef.current
     try {
-      const [fc, ag, iv, cu] = await Promise.all([
-        fetch(`${API}/api/forecast`).then(r => r.json()),
-        fetch(`${API}/api/agent/log`).then(r => r.json()),
-        fetch(`${API}/api/inference-view`).then(r => r.json()),
-        fetch(`${API}/api/cursor`).then(r => r.json()),
-      ])
-      const rows = (fc.dates || []).map((d, i) => ({
-        date: d,
-        actuals: fc.actuals[i],
-        predicted_active: fc.predicted_active[i],
-      }))
-      setChartData(rows)
-      setActivePack(fc.active_pack || 'pack_default')
-      setAgentLog(ag.entries || [])
-      setInferenceView(iv)
-      setCursor(cu)
-      setTotalDays(cu.total_days || 1000)
+      const cu = knownCursor || await fetchJson('/api/cursor')
+      if (seq !== refreshSeqRef.current) return cu
+      applyCursor(cu)
+      await fetchDependentState(seq)
       return cu
     } catch (e) { console.error('fetchAll failed', e) }
-  }, [])
+  }, [applyCursor, fetchDependentState])
 
   useEffect(() => { fetchAll() }, [fetchAll])
 
   const advanceOnce = useCallback(async (step = 30) => {
+    if (advancingRef.current) return cursorRef.current
+    advancingRef.current = true
     setLoading(true)
     try {
-      await fetch(`${API}/api/cursor/advance`, {
+      const nextCursor = await fetchJson('/api/cursor/advance', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ step }),
       })
-      return await fetchAll()
-    } finally { setLoading(false) }
-  }, [fetchAll])
+      applyCursor(nextCursor)
+      await fetchAll(nextCursor)
+      return nextCursor
+    } finally {
+      advancingRef.current = false
+      setLoading(false)
+    }
+  }, [applyCursor, fetchAll])
 
   const handleReset = async () => {
     playRef.current = false; setPlaying(false)
     setLoading(true)
     try {
-      await fetch(`${API}/api/cursor/reset`, { method: 'POST' })
-      await fetchAll()
+      const nextCursor = await fetchJson('/api/cursor/reset', { method: 'POST' })
+      applyCursor(nextCursor)
+      await fetchAll(nextCursor)
     } finally { setLoading(false) }
   }
 
@@ -520,38 +565,59 @@ export default function App() {
     playRef.current = false; setPlaying(false)
     setLoading(true)
     try {
-      await fetch(`${API}/api/cursor/set`, {
+      const nextCursor = await fetchJson('/api/cursor/set', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ idx }),
       })
-      await fetchAll()
+      applyCursor(nextCursor)
+      await fetchAll(nextCursor)
     } catch (e) { console.error(e) }
     finally { setLoading(false) }
   }
 
   // ── Autoplay ───────────────────────────────────────────────────────────────
-  const intervalRef = useRef(null)
-
   const stopPlay = useCallback(() => {
     playRef.current = false; setPlaying(false)
-    if (intervalRef.current) { clearInterval(intervalRef.current); intervalRef.current = null }
+    if (autoplayRef.current) {
+      clearTimeout(autoplayRef.current)
+      autoplayRef.current = null
+    }
   }, [])
 
   const handleTogglePlay = useCallback(() => {
     if (playRef.current) { stopPlay(); return }
     playRef.current = true; setPlaying(true)
+  }, [stopPlay])
+
+  useEffect(() => {
+    if (!playing) return undefined
+
+    let cancelled = false
 
     const tick = async () => {
-      if (!playRef.current) return
+      if (cancelled || !playRef.current) return
       const cur = cursorRef.current
       if (cur && cur.cursor_idx >= totalRef.current - 1) { stopPlay(); return }
+
       const next = await advanceOnce(30)
-      if (next && next.cursor_idx >= totalRef.current - 1) stopPlay()
+      if (cancelled || !playRef.current) return
+      if (next && next.cursor_idx >= totalRef.current - 1) {
+        stopPlay()
+        return
+      }
+
+      autoplayRef.current = setTimeout(tick, 950)
     }
 
     tick()
-    intervalRef.current = setInterval(tick, 950)
-  }, [advanceOnce, stopPlay])
+    return () => {
+      cancelled = true
+      if (autoplayRef.current) {
+        clearTimeout(autoplayRef.current)
+        autoplayRef.current = null
+      }
+    }
+  }, [advanceOnce, playing, stopPlay])
 
   useEffect(() => () => stopPlay(), [stopPlay])
 

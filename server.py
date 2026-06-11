@@ -136,6 +136,7 @@ def advance_cursor():
     return jsonify({
         "cursor_idx":    _cursor_idx,
         "cursor_date":   date_str,
+        "total_days":    len(df),
         "active_pack":   m.get_active_pack(),
         "agent_activity": activity,
     })
@@ -144,12 +145,18 @@ def advance_cursor():
 @app.route("/api/cursor/reset", methods=["POST"])
 def reset_cursor():
     global _cursor_idx
+    df = _load_data()
     _cursor_idx = 0
     m._active_pack = "pack_default"
     # Clear agent log so replay starts fresh
     if ag.AGENT_LOG_PATH.exists():
         ag.AGENT_LOG_PATH.unlink()
-    return jsonify({"cursor_idx": 0, "active_pack": m.get_active_pack()})
+    return jsonify({
+        "cursor_idx": 0,
+        "cursor_date": df.index[0].strftime("%Y-%m-%d"),
+        "total_days": len(df),
+        "active_pack": m.get_active_pack(),
+    })
 
 
 @app.route("/api/cursor/set", methods=["POST"])
@@ -168,6 +175,7 @@ def set_cursor():
     return jsonify({
         "cursor_idx":  _cursor_idx,
         "cursor_date": date_str,
+        "total_days":  len(df),
         "active_pack": m.get_active_pack(),
     })
 
