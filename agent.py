@@ -15,6 +15,7 @@ import os
 import json
 import pathlib
 import datetime
+import traceback
 import pandas as pd
 from dotenv import load_dotenv
 
@@ -25,6 +26,7 @@ load_dotenv()
 
 VERTEX_PROJECT  = os.getenv("GOOGLE_CLOUD_PROJECT", "")
 VERTEX_LOCATION = os.getenv("GOOGLE_CLOUD_LOCATION", "us-central1")
+GEMINI_MODEL    = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 USE_GEMINI      = bool(VERTEX_PROJECT)
 
 AGENT_LOG_PATH = pathlib.Path("data") / "agent_log.jsonl"
@@ -203,7 +205,7 @@ Respond ONLY with valid JSON (no markdown):
 
     try:
         response = client.models.generate_content(
-            model="gemini-2.0-flash-001",
+            model=GEMINI_MODEL,
             contents=prompt,
         )
         text = response.text.strip()
@@ -439,24 +441,40 @@ def get_agent_log() -> list[dict]:
 # Gemini client init
 # ---------------------------------------------------------------------------
 
-def get_gemini_client():
-    if not USE_GEMINI:
-        return None
+def _adc_credentials_available() -> bool:
     try:
-        import vertexai
-        from vertexai.generative_models import GenerativeModel
-        vertexai.init(project=VERTEX_PROJECT, location=VERTEX_LOCATION)
+        import google.auth
+        google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        return True
+    except Exception:
+        return False
 
-        class _Client:
-            class models:
-                @staticmethod
-                def generate_content(model: str, contents: str):
-                    gm = GenerativeModel(model)
-                    return gm.generate_content(contents)
 
-        return _Client()
+def get_gemini_client():
+    print(f"[agent] Gemini enabled: {USE_GEMINI}")
+    adc_found = _adc_credentials_available()
+    print(f"[agent] ADC credentials found: {adc_found}")
+
+    if not USE_GEMINI:
+        print("[agent] Gemini client initialization skipped: GOOGLE_CLOUD_PROJECT is not set.")
+        return None
+
+    try:
+        from google import genai
+
+        client = genai.Client(
+            vertexai=True,
+            project=VERTEX_PROJECT,
+            location=VERTEX_LOCATION,
+        )
+        print(
+            "[agent] Gemini client initialization succeeded "
+            f"(project={VERTEX_PROJECT}, location={VERTEX_LOCATION})."
+        )
+        return client
     except Exception as e:
-        print(f"[agent] Vertex AI init failed: {e}. Using deterministic scorer.")
+        print(f"[agent] Gemini client initialization failed: {e}. Using deterministic scorer.")
+        print(traceback.format_exc())
         return None
 
 
