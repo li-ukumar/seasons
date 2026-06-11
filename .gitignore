@@ -1,5 +1,3 @@
-data/season_shift_dataset.csv
-data/feature_performance.csv
 data/agent_log.jsonl
 data/plots/
 models/
