@@ -1,0 +1,8 @@
+# SeasonShift model configuration
+# The agent switches this value when it detects a recurring seasonal regime.
+
+feature_pack: pack_default
+
+# Available packs:
+#   pack_default  — standard features, no seasonal proximity signal
+#   pack_holiday  — adds days_until_christmas; use during Q4 demand surge
